@@ -47,13 +47,23 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         
-        NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged], handler: {(event: NSEvent) in
-            if (self.lastTime != 0) { // ignore old events
+        NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDown, .otherMouseUp, .otherMouseDragged], handler: {(event: NSEvent) in
+            // If this is a mouse button event, don't apply the time filtering
+            if (event.type == .otherMouseDown || event.type == .otherMouseUp || event.type == .otherMouseDragged) {
+                // Process these events regardless of timestamp
+            } else if (self.lastTime != 0) { // ignore old move events
                 if (event.timestamp <= self.lastTime) {
                     self.lastDeltaX = 0;
                     self.lastDeltaY = 0;
                     return;
                 }
+            }
+            
+            // Handle side buttons specially
+            if (event.type == .otherMouseDown || event.type == .otherMouseUp) {
+                // Let the side button events pass through without affecting mouse position
+                self.lastTime = ProcessInfo.processInfo.systemUptime;
+                return;
             }
             
             // pause if not activated
