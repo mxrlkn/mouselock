@@ -4,7 +4,7 @@ import SwiftUI
 struct mouselockApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @StateObject var appState = AppState.shared
-    
+
     var body: some Scene {
         WindowGroup {
             ContentView(appState: appState)
@@ -14,11 +14,11 @@ struct mouselockApp: App {
 
 class AppState: ObservableObject {
     static let shared = AppState();
-    
+
     @Published var games: Dictionary<String, String> = [
         "com.riotgames.LeagueofLegends.GameClient": "1/League of Legends"
     ];
-    
+
     @Published var width: String = UserDefaults.standard.string(forKey: "width") ?? "1920" {
         didSet {UserDefaults.standard.set(self.width, forKey: "width")}
     };
@@ -34,71 +34,96 @@ class AppState: ObservableObject {
 }
 
 class AppDelegate: NSObject, NSApplicationDelegate {
-    var lastTime: TimeInterval = 0;
-    var lastDeltaX: CGFloat = 0;
-    var lastDeltaY: CGFloat = 0;
-        
+    var eventTap: CFMachPort?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
-        
+
         // remove stale games from activegames
         for (key, _) in AppState.shared.activegames {
             if (AppState.shared.games[key] == nil) {
                 AppState.shared.activegames.removeValue(forKey: key);
             }
         }
-        
-        NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged], handler: {(event: NSEvent) in
-            if (self.lastTime != 0) { // ignore old events
-                if (event.timestamp <= self.lastTime) {
-                    self.lastDeltaX = 0;
-                    self.lastDeltaY = 0;
-                    return;
+
+        if (startEventTap() == false) {
+            // needs accessibility permission; prompt and retry until granted
+            AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary);
+            Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { timer in
+                if (self.startEventTap()) {
+                    timer.invalidate();
                 }
             }
-            
-            // pause if not activated
-            if (AppState.shared.active == false && (AppState.shared.activegames[(NSWorkspace().frontmostApplication?.bundleIdentifier ?? "")] ?? false) == false) {
-                return;
-            }
-            
-            // mouse lock
-            let deltaX = event.deltaX - self.lastDeltaX;
-            let deltaY = event.deltaY - self.lastDeltaY;
-            let x = event.locationInWindow.flipped.x;
-            let y = event.locationInWindow.flipped.y;
+        }
+    }
 
-            let window = (NSScreen.main?.frame.size)!
-            
-            let width = CGFloat(Int(AppState.shared.width) ?? Int(window.width));
-            let height = CGFloat(Int(AppState.shared.height) ?? Int(window.height));
-            
-            // add 1 to be sure we're completely inside window
-            let widthCut = ((window.width - width) / 2) + 1;
-            let heightCut = ((window.height - height) / 2) + 1;
-            
-            // confine points to width and height
-            let xPoint = clamp(x + deltaX, minValue: widthCut, maxValue: window.width - widthCut);
-            let yPoint = clamp(y + deltaY, minValue: heightCut, maxValue: window.height - heightCut);
-            
-            // save old deltas
-            self.lastDeltaX = xPoint - x;
-            self.lastDeltaY = yPoint - y;
-            
-            CGWarpMouseCursorPosition(CGPoint(x: xPoint, y: yPoint));
-            self.lastTime = ProcessInfo.processInfo.systemUptime;
-        });
+    func startEventTap() -> Bool {
+        let mask: CGEventMask =
+            (1 << CGEventType.mouseMoved.rawValue) |
+            (1 << CGEventType.leftMouseDragged.rawValue) |
+            (1 << CGEventType.rightMouseDragged.rawValue);
+
+        guard let tap = CGEvent.tapCreate(
+            tap: .cghidEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: { _, type, event, refcon in
+                return Unmanaged<AppDelegate>.fromOpaque(refcon!).takeUnretainedValue().handle(type: type, event: event);
+            },
+            userInfo: Unmanaged.passUnretained(self).toOpaque()
+        ) else {
+            return false;
+        }
+
+        eventTap = tap;
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0);
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes);
+        CGEvent.tapEnable(tap: tap, enable: true);
+        return true;
+    }
+
+    func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        // the system disables the tap if the callback stalls; turn it back on
+        if (type == .tapDisabledByTimeout || type == .tapDisabledByUserInput) {
+            if let tap = eventTap {
+                CGEvent.tapEnable(tap: tap, enable: true);
+            }
+            return Unmanaged.passUnretained(event);
+        }
+
+        // pause if not activated
+        if (AppState.shared.active == false && (AppState.shared.activegames[(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "")] ?? false) == false) {
+            return Unmanaged.passUnretained(event);
+        }
+
+        let screen = CGDisplayBounds(CGMainDisplayID());
+
+        let width = CGFloat(Int(AppState.shared.width) ?? Int(screen.width));
+        let height = CGFloat(Int(AppState.shared.height) ?? Int(screen.height));
+
+        // add 1 to be sure we're completely inside window
+        let widthCut = ((screen.width - width) / 2) + 1;
+        let heightCut = ((screen.height - height) / 2) + 1;
+
+        let location = event.location;
+        let clamped = CGPoint(
+            x: clamp(location.x, minValue: screen.minX + widthCut, maxValue: screen.maxX - widthCut),
+            y: clamp(location.y, minValue: screen.minY + heightCut, maxValue: screen.maxY - heightCut)
+        );
+
+        // only touch the event when the cursor actually leaves the allowed area
+        if (clamped != location) {
+            event.location = clamped;
+            CGWarpMouseCursorPosition(clamped);
+            // re-associate to cancel the post-warp suppression of hardware events
+            CGAssociateMouseAndMouseCursorPosition(1);
+        }
+
+        return Unmanaged.passUnretained(event);
     }
 }
 
 
 public func clamp<T>(_ value: T, minValue: T, maxValue: T) -> T where T : Comparable {
     return min(max(value, minValue), maxValue)
-}
-
-extension NSPoint {
-    var flipped: NSPoint {
-        let frame = (NSScreen.main?.frame)!
-        let y = frame.size.height - self.y
-        return NSPoint(x: self.x, y: y)
-    }
 }
