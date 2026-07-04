@@ -1,8 +1,8 @@
 #!/bin/sh
 set -e
 
-# get version tag or commit id
-VERSION=$(git describe HEAD)
+# get version tag or commit id, fallback to commit hash if no tags exist
+VERSION=$(git describe HEAD 2>/dev/null || git rev-parse --short HEAD)
 
 # set app version
 agvtool new-version ${VERSION:1}
