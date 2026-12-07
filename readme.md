@@ -22,7 +22,20 @@ In League of Legends (and potentially other games), the cursor is not locked pro
 
 ## Requirements
 
-Requires MacOS 11.0 or later.
+Requires MacOS 12.0 or later.
+
+
+## Modes
+
+- **Clamp (default):** reads the real cursor position and only moves it back when it leaves the lock area. It never adds or subtracts mouse movement, so the cursor does not drift or push back against you. It locks to the game's window (falling back to the main display), so it works with several monitors and the cursor can no longer escape to a neighbouring screen.
+- **Legacy:** the original algorithm, which re-applies mouse deltas after each warp. Kept for comparison. With several monitors it can drift, fight your movement near the edges, or let the cursor escape to another screen.
+
+The lock area is set with Width/Height, centered on the game window. Use a value slightly smaller than your screen (e.g. `2550 × 1430` on a 2560 × 1440 display) to keep the cursor a few pixels away from the edges.
+
+
+## Debug log
+
+If the cursor still misbehaves, turn on **Write mouse log (CSV)**, play until it happens, and attach the newest file from `~/Library/Logs/Mouselock/` (button **Open log folder**) to an issue, together with the time it happened. The last 5 logs are kept.
 
 
 ## Tips
