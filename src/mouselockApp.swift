@@ -80,10 +80,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             MouseLogger.shared.comment("screens changed: " + MouseLogger.screensDescription())
         }
 
-        NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged], handler: {(event: NSEvent) in
+        // .otherMouseDragged = moving while holding the middle or a side button (e.g. push-to-talk);
+        // without it the cursor is not confined while one of those buttons is held.
+        NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged], handler: {(event: NSEvent) in
             if AppState.shared.safeMode {
                 self.handleClamp(event)
-            } else {
+            } else if event.type != .otherMouseDragged {
+                // legacy mode keeps its original behaviour
                 self.handleLegacy(event)
             }
         });
