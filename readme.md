@@ -30,6 +30,8 @@ Requires MacOS 12.0 or later.
 - **Clamp (default):** reads the real cursor position and only moves it back when it leaves the lock area. It never adds or subtracts mouse movement, so the cursor does not drift or push back against you. It locks to the game's window (falling back to the main display), so it works with several monitors and the cursor can no longer escape to a neighbouring screen.
 - **Legacy:** the original algorithm, which re-applies mouse deltas after each warp. Kept for comparison. With several monitors it can drift, fight your movement near the edges, or let the cursor escape to another screen.
 
+Clamp mode asks for **Accessibility** permission (System Settings → Privacy & Security → Accessibility → enable Mouselock). With it, Mouselock sees mouse events before macOS applies them: a fast flick can no longer carry the cursor onto another monitor, and a click at that moment still goes to the game instead of activating another app. Without the permission it still works, but only corrects the cursor after it has moved. After updating the app you may need to switch the permission off and on again.
+
 The lock area is set with Width/Height, centered on the game window. Use a value slightly smaller than your screen (e.g. `2550 × 1430` on a 2560 × 1440 display) to keep the cursor a few pixels away from the edges.
 
 
