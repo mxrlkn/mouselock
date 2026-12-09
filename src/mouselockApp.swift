@@ -63,6 +63,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // ("local events suppression"), which makes the cursor stick at the edges.
     let eventSource = CGEventSource(stateID: .combinedSessionState)
 
+    // Event tap (needs Accessibility permission). It sees mouse events *before* macOS applies
+    // them, so a click that lands outside the lock area (e.g. on another monitor during a fast
+    // flick) is moved back inside instead of activating another app. Without permission we fall
+    // back to the global monitor, which only sees events after the fact.
+    var eventTap: CFMachPort? = nil
+    var tapRetryTimer: Timer? = nil
+
     func applicationDidFinishLaunching(_ notification: Notification) {
 
         // remove stale games from activegames
@@ -80,11 +87,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             MouseLogger.shared.comment("screens changed: " + MouseLogger.screensDescription())
         }
 
+        installEventTapOrRetry()
+
         // .otherMouseDragged = moving while holding the middle or a side button (e.g. push-to-talk);
         // without it the cursor is not confined while one of those buttons is held.
         NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged], handler: {(event: NSEvent) in
             if AppState.shared.safeMode {
-                self.handleClamp(event)
+                if self.eventTap == nil { self.handleClamp(event) }   // the tap handles it otherwise
             } else if event.type != .otherMouseDragged {
                 // legacy mode keeps its original behaviour
                 self.handleLegacy(event)
@@ -138,33 +147,118 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return result
     }
 
+    /// Lock rectangle (inset by 1 so the cursor never touches the very edge) and the point
+    /// inside it closest to `p`.
+    func clampTarget(_ p: CGPoint) -> (target: CGPoint, rect: CGRect) {
+        let b = currentLockBounds()
+        let w = min(AppState.shared.lockWidth ?? b.width, b.width)
+        let h = min(AppState.shared.lockHeight ?? b.height, b.height)
+        let rect = CGRect(x: b.midX - w / 2, y: b.midY - h / 2, width: w, height: h).insetBy(dx: 1, dy: 1)
+        let tx = clamp(p.x, minValue: rect.minX, maxValue: rect.maxX - 1)
+        let ty = clamp(p.y, minValue: rect.minY, maxValue: rect.maxY - 1)
+        return (CGPoint(x: tx, y: ty), rect)
+    }
+
+    func warp(to t: CGPoint) {
+        eventSource?.localEventsSuppressionInterval = 0
+        CGWarpMouseCursorPosition(t)
+        CGAssociateMouseAndMouseCursorPosition(1)
+    }
+
+    /// Fallback path (no Accessibility permission): global monitor, sees events after they happened.
     func handleClamp(_ event: NSEvent) {
         guard isLockActive() else {
-            MouseLogger.shared.event(mode: "clamp", app: frontBundleId(), event: event, note: "inactive")
+            MouseLogger.shared.event(mode: "clamp", app: frontBundleId(), ts: event.timestamp,
+                                     dx: event.deltaX, dy: event.deltaY,
+                                     cursor: CGEvent(source: nil)?.location, note: "inactive")
             return
         }
 
         let p = CGEvent(source: nil)?.location ?? .zero
-        let b = currentLockBounds()
+        let (t, rect) = clampTarget(p)
+        let needWarp = t != p
 
-        let w = min(AppState.shared.lockWidth ?? b.width, b.width)
-        let h = min(AppState.shared.lockHeight ?? b.height, b.height)
-        // inset by 1 so the cursor never touches the very edge of the screen
-        let rect = CGRect(x: b.midX - w / 2, y: b.midY - h / 2, width: w, height: h).insetBy(dx: 1, dy: 1)
-
-        let tx = clamp(p.x, minValue: rect.minX, maxValue: rect.maxX - 1)
-        let ty = clamp(p.y, minValue: rect.minY, maxValue: rect.maxY - 1)
-        let needWarp = tx != p.x || ty != p.y
-
-        MouseLogger.shared.event(mode: "clamp", app: frontBundleId(), event: event, cursor: p,
-                                 target: CGPoint(x: tx, y: ty), warped: needWarp,
+        MouseLogger.shared.event(mode: "clamp", app: frontBundleId(), ts: event.timestamp,
+                                 dx: event.deltaX, dy: event.deltaY, cursor: p,
+                                 target: t, warped: needWarp,
                                  note: (needWarp ? "clamp-" : "inside-") + lockBoundsSource, rect: rect)
 
-        if needWarp {
-            eventSource?.localEventsSuppressionInterval = 0
-            CGWarpMouseCursorPosition(CGPoint(x: tx, y: ty))
-            CGAssociateMouseAndMouseCursorPosition(1)
+        if needWarp { warp(to: t) }
+    }
+
+    // MARK: - Event tap
+
+    static let tapMoveTypes: [CGEventType] = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+    static let tapClickTypes: [CGEventType] = [.leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp]
+
+    func installEventTapOrRetry() {
+        if installEventTap() { return }
+        // ask once for Accessibility permission, then keep retrying quietly
+        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(opts)
+        MouseLogger.shared.comment("event tap unavailable (no Accessibility permission), using global monitor")
+        tapRetryTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] timer in
+            if self?.installEventTap() == true { timer.invalidate() }
         }
+    }
+
+    func installEventTap() -> Bool {
+        guard eventTap == nil else { return true }
+        var mask: CGEventMask = 0
+        for t in AppDelegate.tapMoveTypes + AppDelegate.tapClickTypes { mask |= CGEventMask(1) << t.rawValue }
+        let callback: CGEventTapCallBack = { _, type, event, refcon in
+            let me = Unmanaged<AppDelegate>.fromOpaque(refcon!).takeUnretainedValue()
+            return me.handleTap(type: type, event: event)
+        }
+        guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
+                                          options: .defaultTap, eventsOfInterest: mask,
+                                          callback: callback,
+                                          userInfo: Unmanaged.passUnretained(self).toOpaque()) else { return false }
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        eventTap = tap
+        MouseLogger.shared.comment("event tap active")
+        return true
+    }
+
+    func handleTap(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        let pass = Unmanaged.passUnretained(event)
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let tap = eventTap { CGEvent.tapEnable(tap: tap, enable: true) }
+            MouseLogger.shared.comment("event tap re-enabled after \(type == .tapDisabledByTimeout ? "timeout" : "user input")")
+            return pass
+        }
+        guard AppState.shared.safeMode else { return pass }
+
+        let isClick = AppDelegate.tapClickTypes.contains(type)
+        let p = event.location
+        let ts = Double(event.timestamp) / 1_000_000_000
+        let dx = CGFloat(event.getDoubleValueField(.mouseEventDeltaX))
+        let dy = CGFloat(event.getDoubleValueField(.mouseEventDeltaY))
+
+        guard isLockActive() else {
+            MouseLogger.shared.event(mode: "tap", app: frontBundleId(), ts: ts, dx: dx, dy: dy, cursor: p, note: "inactive")
+            return pass
+        }
+
+        let (t, rect) = clampTarget(p)
+        let outside = t != p
+        if outside {
+            // move the event itself back inside: for a click this decides which window receives it
+            event.location = t
+            warp(to: t)
+        }
+
+        let note: String
+        if isClick {
+            note = outside ? "click-fixed-" + lockBoundsSource : "click"
+        } else {
+            note = (outside ? "clamp-" : "inside-") + lockBoundsSource
+        }
+        MouseLogger.shared.event(mode: "tap", app: frontBundleId(), ts: ts, dx: dx, dy: dy, cursor: p,
+                                 target: t, warped: outside, note: note, rect: rect)
+        return pass
     }
 
     // MARK: - Legacy mode (original algorithm, unchanged)
@@ -172,7 +266,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func handleLegacy(_ event: NSEvent) {
         if (self.lastTime != 0) { // ignore old events
             if (event.timestamp <= self.lastTime) {
-                MouseLogger.shared.event(mode: "legacy", app: frontBundleId(), event: event, note: "dropped_old_event")
+                MouseLogger.shared.event(mode: "legacy", app: frontBundleId(), ts: event.timestamp, dx: event.deltaX, dy: event.deltaY, note: "dropped_old_event")
                 self.lastDeltaX = 0;
                 self.lastDeltaY = 0;
                 return;
@@ -181,7 +275,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // pause if not activated
         if !isLockActive() {
-            MouseLogger.shared.event(mode: "legacy", app: frontBundleId(), event: event, note: "inactive")
+            MouseLogger.shared.event(mode: "legacy", app: frontBundleId(), ts: event.timestamp, dx: event.deltaX, dy: event.deltaY, note: "inactive")
             return;
         }
 
@@ -204,7 +298,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let xPoint = clamp(x + deltaX, minValue: widthCut, maxValue: window.width - widthCut);
         let yPoint = clamp(y + deltaY, minValue: heightCut, maxValue: window.height - heightCut);
 
-        MouseLogger.shared.event(mode: "legacy", app: frontBundleId(), event: event,
+        MouseLogger.shared.event(mode: "legacy", app: frontBundleId(), ts: event.timestamp, dx: event.deltaX, dy: event.deltaY,
                                  cursor: CGPoint(x: x, y: y), target: CGPoint(x: xPoint, y: yPoint), warped: true,
                                  note: String(format: "warp last=(%.2f %.2f)", lastDeltaX, lastDeltaY),
                                  rect: CGRect(x: widthCut, y: heightCut, width: window.width - 2 * widthCut, height: window.height - 2 * heightCut))
@@ -268,14 +362,15 @@ final class MouseLogger {
         append("# " + text)
     }
 
-    func event(mode: String, app: String, event: NSEvent, cursor: CGPoint? = nil, target: CGPoint? = nil,
+    func event(mode: String, app: String, ts: TimeInterval, dx: CGFloat, dy: CGFloat,
+               cursor: CGPoint? = nil, target: CGPoint? = nil,
                warped: Bool = false, note: String, rect: CGRect? = nil) {
         guard isRunning else { return }
         let now = ProcessInfo.processInfo.systemUptime
         func f(_ v: CGFloat?) -> String { v.map { String(format: "%.1f", $0) } ?? "" }
         let r = rect.map { String(format: "%.0f %.0f %.0fx%.0f", $0.origin.x, $0.origin.y, $0.width, $0.height) } ?? ""
-        append(String(format: "%.4f,%.4f,", now, event.timestamp) +
-               [mode, app, f(cursor?.x), f(cursor?.y), String(format: "%.2f,%.2f", event.deltaX, event.deltaY),
+        append(String(format: "%.4f,%.4f,", now, ts) +
+               [mode, app, f(cursor?.x), f(cursor?.y), String(format: "%.2f,%.2f", dx, dy),
                 f(target?.x), f(target?.y), warped ? "1" : "0", note, "\"\(r)\""].joined(separator: ","))
     }
 
